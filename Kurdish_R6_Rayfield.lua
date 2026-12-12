@@ -5044,3 +5044,221 @@ Rayfield:Notify({
 	Content = "社敬周顺义",
 	Duration = 4,
 })
+
+-- ===================== 静默飞行 + 独立碰撞穿透 =====================
+-- 说明：上方已定义 plr / Players / RunService / Rayfield / TabFunc，本模块直接复用。
+-- 碰撞穿透已与旋转/静默飞行解耦：马、玩家各一个开关，各自每帧处理，关闭即还原。
+local Player = plr
+
+-- 安全取角色 / Humanoid / HRP：角色未加载、被销毁、被锁定都不炸
+local function SafeGetCharacter(p)
+	if not p then return nil end
+	local ok, ch = pcall(function() return p.Character end)
+	if ok and ch and ch.Parent then return ch end
+	return nil
+end
+
+-- 注意：这几个函数会在 RunService.Stepped 回调里被每帧调用，Luau 不允许在该事件里 yield，
+-- 所以一律用同步 FindFirstChild*，绝不用 WaitForChild。角色刚生成时找不到属正常，下一帧重试即可。
+local function SafeGetHumanoid(char)
+	if not char then return nil end
+	local ok, hum = pcall(function() return char:FindFirstChildOfClass("Humanoid") end)
+	if ok then return hum end
+	return nil
+end
+
+local function SafeGetHRP(char)
+	if not char then return nil end
+	local ok, hrp = pcall(function() return char:FindFirstChild("HumanoidRootPart") end)
+	if ok then return hrp end
+	return nil
+end
+
+local Enabled = false
+local flyConnections = {}
+
+-- ===== 独立碰撞穿透状态：马 / 玩家各一套，互不依赖，也不依赖静默飞行与旋转 =====
+local horseNoClipOn = false
+local playerNoClipOn = false
+local horseConn = nil
+local playerConn = nil
+local horseOriginals = {}        -- [BasePart] = 原始 CanCollide（HeavyHorse）
+local otherPlayerOriginals = {}  -- [BasePart] = 原始 CanCollide（他人角色）
+
+local function isHeavyHorse(inst)
+	if not inst or not inst:IsA("BasePart") then return false end
+	return string.find(string.lower(inst.Name), "heavyhorse", 1, true) ~= nil
+end
+
+local function getGarbageFolder()
+	return workspace:FindFirstChild("GarbageColletion")
+		or workspace:FindFirstChild("GarbageCollection")
+end
+
+-- ===== 马碰撞穿透：每帧扫描 GarbageColletion / GarbageCollection 下的 HeavyHorse =====
+-- 注意：每次都尝试写 false，这样即使马被外部重新打开碰撞，下一帧也会被压回去。
+-- 原始值只在第一次记录，绝不被后续帧覆盖，关闭开关时才能精确还原。
+local function processHorseCollision()
+	if not horseNoClipOn then return end
+	local folder = getGarbageFolder()
+	if not folder then return end
+	for _, d in ipairs(folder:GetDescendants()) do
+		if isHeavyHorse(d) then
+			pcall(function()
+				if horseOriginals[d] == nil then horseOriginals[d] = d.CanCollide end
+				d.CanCollide = false
+			end)
+		end
+	end
+end
+
+-- 关闭马碰撞开关时还原：只还原本模块改过的马，不动别人改的
+local function restoreHorseCollision()
+	for part, orig in pairs(horseOriginals) do
+		pcall(function()
+			if part and part.Parent then part.CanCollide = orig end
+		end)
+		horseOriginals[part] = nil
+	end
+end
+
+local function updateHorseNoClip()
+	if horseNoClipOn then
+		if not horseConn then
+			horseConn = RunService.Stepped:Connect(processHorseCollision)
+		end
+		processHorseCollision() -- 开开关立刻生效，不等下一帧
+	else
+		if horseConn then horseConn:Disconnect(); horseConn = nil end
+		restoreHorseCollision()
+	end
+end
+
+-- ===== 玩家碰撞穿透：每帧扫描其他玩家角色的所有 BasePart =====
+local function processPlayerCollision()
+	if not playerNoClipOn then return end
+	for _, otherPlayer in pairs(Players:GetPlayers()) do
+		if otherPlayer ~= Player then
+			local otherChar = SafeGetCharacter(otherPlayer)
+			if otherChar then
+				for _, part in pairs(otherChar:GetDescendants()) do
+					if part:IsA("BasePart") then
+						pcall(function()
+							if otherPlayerOriginals[part] == nil then
+								otherPlayerOriginals[part] = part.CanCollide
+							end
+							part.CanCollide = false
+						end)
+					end
+				end
+			end
+		end
+	end
+end
+
+-- 关闭玩家碰撞开关时还原
+local function restorePlayerCollision()
+	for part, orig in pairs(otherPlayerOriginals) do
+		pcall(function()
+			if part and part.Parent then part.CanCollide = orig end
+		end)
+		otherPlayerOriginals[part] = nil
+	end
+end
+
+local function updatePlayerNoClip()
+	if playerNoClipOn then
+		if not playerConn then
+			playerConn = RunService.Stepped:Connect(processPlayerCollision)
+		end
+		processPlayerCollision() -- 开开关立刻生效
+	else
+		if playerConn then playerConn:Disconnect(); playerConn = nil end
+		restorePlayerCollision()
+	end
+end
+
+local function ToggleSilentFly(state)
+	Enabled = state and true or false
+
+	-- 先断开上一轮全部连接，防止反复开关叠加线程
+	for _, conn in pairs(flyConnections) do
+		if conn then pcall(function() conn:Disconnect() end) end
+	end
+	flyConnections = {}
+
+	if not Enabled then
+		-- 碰撞穿透已完全独立，静默飞行关闭时不再碰任何 CanCollide
+		local hum = SafeGetHumanoid(SafeGetCharacter(Player))
+		if hum then pcall(function() hum.AutoRotate = true end) end
+		return
+	end
+
+	local stepConn = RunService.Stepped:Connect(function()
+		if not Enabled then return end
+		local char = SafeGetCharacter(Player)
+		local hum = SafeGetHumanoid(char)
+		local hrp = SafeGetHRP(char)
+		if hum and hrp then
+			pcall(function()
+				hum.PlatformStand = false
+				hum.Sit = false
+				hum.AutoRotate = true
+				local cur = hum:GetState()
+				if cur == Enum.HumanoidStateType.Physics
+					or cur == Enum.HumanoidStateType.FallingDown
+					or cur == Enum.HumanoidStateType.Ragdoll then
+					hum:ChangeState(Enum.HumanoidStateType.GettingUp)
+				end
+			end)
+		end
+	end)
+	table.insert(flyConnections, stepConn)
+end
+
+-- UI：静默飞行（只管站立状态，不再碰任何碰撞）
+TabFunc:CreateSection("静默飞行")
+TabFunc:CreateToggle({
+	Name = "静默飞行(开关)",
+	CurrentValue = false,
+	Callback = function(v)
+		ToggleSilentFly(v)
+		Rayfield:Notify({
+			Title = v and "静默飞行 已开启" or "静默飞行 已关闭",
+			Content = v and "已锁定站立状态；碰撞穿透请到下方独立开关开启。"
+			            or "连接已断开，站立状态恢复正常。",
+			Duration = 3,
+		})
+	end,
+})
+
+-- UI：独立碰撞穿透（马 / 玩家各一个开关，各自每帧处理，与飞行和旋转完全无关）
+TabFunc:CreateSection("独立碰撞穿透")
+TabFunc:CreateToggle({
+	Name = "马碰撞穿透",
+	CurrentValue = false,
+	Callback = function(v)
+		horseNoClipOn = v
+		updateHorseNoClip()
+		Rayfield:Notify({
+			Title = v and "马碰撞穿透 已开启" or "马碰撞穿透 已关闭",
+			Content = v and "每帧关闭 GarbageColletion 下所有 HeavyHorse 的碰撞。"
+			            or "所有 HeavyHorse 碰撞已还原。",
+			Duration = 3,
+		})
+	end,
+})
+TabFunc:CreateToggle({
+	Name = "玩家碰撞穿透",
+	CurrentValue = false,
+	Callback = function(v)
+		playerNoClipOn = v
+		updatePlayerNoClip()
+		Rayfield:Notify({
+			Title = v and "玩家碰撞穿透 已开启" or "玩家碰撞穿透 已关闭",
+			Content = v and "每帧关闭其他玩家角色所有 BasePart 的碰撞。"
+			            or "其他玩家角色碰撞已还原。",
+			Duration = 3,
+		})
+	end,
+})
